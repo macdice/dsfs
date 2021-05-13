@@ -1,0 +1,6 @@
+(create "/f" 33345 33152 5)
+(write "/f" "0123456789" 0 5)
+(fsync "/f" 0 5)
+(ftruncate "/f" 4 5)
+(write "/f" "AB" 6 5)
+(release 5)

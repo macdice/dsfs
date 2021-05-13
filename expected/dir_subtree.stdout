@@ -1,0 +1,36 @@
+--- take 0
+--- take 1
+lost directory change due to power loss: mkdir /d
+--- take 2
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: create /d/f
+--- take 3
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: create /d/f
+--- take 4
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: create /d/f
+--- take 5
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: create /d/f
+--- take 6
+lost directory change due to power loss: mkdir /d
+--- take 7
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: rename /d /e
+--- take 8
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: rename /d /e
+lost directory change due to power loss: create /e/g
+--- take 9
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: rename /d /e
+lost directory change due to power loss: create /e/g
+--- take 10
+lost directory change due to power loss: mkdir /d
+lost directory change due to power loss: rename /d /e
+lost directory change due to power loss: create /e/g
+lost directory change due to power loss: unlink /e/f
+--- take 11
+lost directory change due to power loss: create /e/g
+lost directory change due to power loss: unlink /e/f

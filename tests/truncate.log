@@ -1,0 +1,8 @@
+(create "/f" 33345 33152 5)
+(write "/f" "hello world" 0 5)
+(ftruncate "/f" 6 5)
+(fsync "/f" 0 5)
+(write "/f" "again" 6 5)
+(truncate "/f" 3)
+(fsync "/f" 0 5)
+(release 5)

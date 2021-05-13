@@ -1,0 +1,18 @@
+--- take 0
+--- take 1
+--- take 2
+inode X forgot 2 sectors due to power loss
+--- take 3
+--- take 4
+inode X forgot 2 sectors due to power loss
+--- take 5
+inode X forgot 2 sectors due to fsync failure
+--- take 6
+inode X forgot 2 sectors due to fsync failure
+--- take 7
+inode X forgot 2 sectors due to fsync failure
+inode X forgot 1 sectors due to power loss
+--- take 8
+inode X forgot 2 sectors due to fsync failure
+--- take 9
+inode X forgot 2 sectors due to fsync failure

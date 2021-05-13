@@ -1,0 +1,5 @@
+dsfs_record
+dsfs_replay
+test_program
+*.o
+output/

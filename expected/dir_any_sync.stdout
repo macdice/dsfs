@@ -1,0 +1,15 @@
+--- take 0
+--- take 1
+lost directory change due to power loss: create /a
+--- take 2
+lost directory change due to power loss: create /a
+lost directory change due to power loss: create /b
+--- take 3
+--- take 4
+lost directory change due to power loss: create /c
+--- take 5
+lost directory change due to power loss: create /c
+--- take 6
+lost directory change due to power loss: create /c
+--- take 7
+lost directory change due to power loss: create /c

@@ -1,0 +1,11 @@
+--- take 0
+--- take 1
+--- take 2
+inode X forgot 2 sectors due to power loss
+--- take 3
+--- take 4
+inode X forgot a truncation due to power loss
+--- take 5
+inode X forgot a truncation due to power loss
+--- take 6
+inode X forgot a truncation due to power loss

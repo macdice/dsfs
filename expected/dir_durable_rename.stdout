@@ -1,0 +1,27 @@
+--- take 0
+--- take 1
+lost directory change due to power loss: create /final
+--- take 2
+lost directory change due to power loss: create /final
+--- take 3
+lost directory change due to power loss: create /final
+--- take 4
+lost directory change due to power loss: create /final
+--- take 5
+--- take 6
+lost directory change due to power loss: create /tmp
+--- take 7
+lost directory change due to power loss: create /tmp
+--- take 8
+lost directory change due to power loss: create /tmp
+--- take 9
+lost directory change due to power loss: create /tmp
+--- take 10
+lost directory change due to power loss: create /tmp
+lost directory change due to power loss: rename /tmp /final
+--- take 11
+--- take 12
+lost directory change due to power loss: symlink /link
+--- take 13
+lost directory change due to power loss: symlink /link
+lost directory change due to power loss: link /hard

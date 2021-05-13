@@ -1,0 +1,8 @@
+(mkdir "/d" 448)
+(create "/d/f" 33345 33152 5)
+(write "/d/f" "abcdef" 0 5)
+(fallocate "/d/f" 0 16 5)
+(fsyncdir "/d" 0)
+(fsync "/d/f" 0 5)
+(fallocate "/d/f" 16 4 -1)
+(release 5)

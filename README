@@ -1,0 +1,416 @@
+DeathStation 9000 file system
+
+A tool for testing crash recovery in databases and similar programs.
+dsfs_record is a FUSE file system that logs everything a program does to
+its files.  dsfs_replay replays the log into a directory, up to any point,
+and then simulates a power loss in a malicious but legal way: data that
+wasn't fsynced is lost or torn, and directory changes that weren't made
+durable are undone.  dsfs_explore does that at many points and checks
+whether the program can recover from each one, and which lost change it
+couldn't survive.
+
+Goals:
+
+  * Simulate crashes with partial writes of user data at sector level
+  * Simulate crashes with lost directory entry changes
+  * Produce human readable data, for some value of human
+  * Produce reproducible results
+  * Support automated testing of database recovery-like projects
+
+Because a workload is recorded once and replayed offline, one run of the
+program under test yields as many crash states as you like, each of which
+can be reproduced exactly from the log and a few options.
+
+
+Building and testing
+
+  To build, you'll need:
+
+    Debian:  apt install libfuse-dev pkg-config g++ make
+    FreeBSD: pkg install fusefs-libs pkgconf
+    macOS:   ...might work with "osxfuse"?
+
+  To run dsfs_record, you'll need:
+
+    Debian:  nothing?  (other distros require group membership)
+    FreeBSD: kldload fusefs (or fusefs_enabled="YES" in /etc/rc.conf)
+             sysctl vfs.usermount=1
+
+  $ make
+  $ make check-replay      # no special privileges needed
+  $ make check             # also records through FUSE
+
+
+Quick start
+
+  $ mkdir mnt underlying
+  $ dsfs_record mnt underlying dsfs.log
+  ... run a workload inside mnt ...
+  $ fusermount -u mnt                          (umount on FreeBSD)
+
+  $ mkdir crashed
+  $ dsfs_replay crashed --take 1000 --writeback none \
+      --directory-writeback none < dsfs.log
+
+  crashed now holds what might be left after a power loss once the first 1000
+  operations had happened, losing everything that wasn't fsynced.  Or, to
+  check recovery after crashes at 50 points around fsyncs:
+
+  $ dsfs_explore --around-syncs --points 50 dsfs.log my_check_script
+
+  See "Hunting for bugs in PostgreSQL" below for a complete example.
+
+
+Recording: dsfs_record
+
+  $ dsfs_record [options] mount_point underlying_dir log_file [fuse options...]
+
+  Everything done inside mount_point really happens in underlying_dir (a
+  directory in your usual file system), and the changes are logged in
+  log_file, one operation per line:
+
+    (create "/pgdata/PG_VERSION" 514 33152 5)
+    (write "/pgdata/PG_VERSION" "14\n" 0 5)
+    (fsync "/pgdata/PG_VERSION" 0 5)
+    (release 5)
+
+  The numbers at the end are file handles, so that operations on the same
+  open file can be matched up.  Logged operations are mkdir, unlink, rmdir,
+  symlink, rename, link, chmod, chown, truncate, ftruncate, create, open,
+  write, release, fsync, fsyncdir, fallocate and utimens, plus fsyncfail and
+  mark (see below).  Data is quoted, with \\, \", \n and \xHH escapes.  Reads
+  aren't logged.  The file system is slow, and single-threaded.
+
+  Marks:
+
+    Looking up /.dsfs-mark/NAME fails, but logs (mark "NAME").  A workload can
+    do that when the program under test says that something is durable, for
+    example after a database acknowledges a commit:
+
+    $ psql -c "insert into t values (42)" && test -e mnt/.dsfs-mark/42
+
+    Every mark before a crash point is then something that must survive a
+    crash there.
+
+  Injecting fsync failures:
+
+    $ dsfs_record --fail-fsync 2 --fail-fsync-path '/base/5/16384$' \
+        mnt underlying dsfs.log
+
+    This makes the 2nd fsync of a path ending in /base/5/16384 fail with EIO
+    (without the "$", paths containing the string match; without
+    --fail-fsync-path, all fsyncs are counted).  --fail-fsync can be
+    repeated.  The failure is logged as "fsyncfail", and replayed as
+    described below.
+
+  Labelling points in time:
+
+    Creating files can label points in the log, for use with --stop-touch and
+    --start-touch:
+
+    $ touch mnt/my_stop_point_1
+
+  FUSE options:
+
+    Extra arguments are passed to FUSE.  By default, libfuse renames a file
+    that is unlinked while it is open to .fuse_hiddenXXX, and only unlinks it
+    when it is closed.  That appears in the log as a rename followed later by
+    an unlink, and the hidden file makes rmdir() of its directory fail with
+    ENOTEMPTY.  "-o hard_remove" avoids that, but then fstat() on such files
+    fails with ENOENT on Linux.
+
+    If the program under test runs as another user, it may need
+    "-o allow_other", or it may be easier to run dsfs_record as that user.
+
+
+Replaying: dsfs_replay
+
+  $ dsfs_replay target_dir [options] < dsfs.log
+
+  This replays the log into target_dir, which can be empty, or a copy of what
+  the mount point contained when recording started.  With no options, the
+  result is identical to underlying_dir: a really inefficient way to copy a
+  directory.  A malformed, unknown or truncated line in the log is an error.
+
+  Choosing what to replay:
+
+    --take N             replay the first N operations, then lose power
+    --skip N             skip the first N operations
+    --stop-touch PATH    stop just before PATH is created
+    --start-touch PATH   start just after PATH is created
+
+    For example, after replaying up to a label, saving a copy, and then
+    restoring it, you can replay what happened between two labels:
+
+    $ dsfs_replay my_copy --start-touch /my_stop_point_1 \
+        --stop-touch /my_stop_point_2 < dsfs.log
+
+    Files that were opened before the start point are reopened by path the
+    first time they're used after it, so they must exist in the copy.
+
+  What a power loss loses: file data
+
+    --writeback MODE says which sectors of written data reach the disk
+    immediately; the rest are held in memory until the file is fsynced, and
+    lost at the power loss:
+
+      all      everything reaches the disk immediately (the default)
+      none     nothing reaches the disk until fsync
+      odd      odd-numbered sectors reach the disk immediately
+      even     even-numbered sectors reach the disk immediately
+      random   a coin is tossed for each sector
+
+    So with odd, even or random, a page that was being written when the power
+    failed can be torn: part old, part new.  --sector-size sets the sector
+    size (default 512).  --seed sets the random number generator's seed
+    (default 0).  It's a portable generator, so the same seed gives the same
+    results on every platform.
+
+    fsync (or fdatasync) makes all of a file's unwritten sectors durable,
+    through any file handle.  close doesn't.
+
+    In the none and random modes, shrinking a file with truncate isn't
+    durable until the file is fsynced either.  In none mode it's undone at
+    the power loss (the bytes that were cut off come back, except where newer
+    data reached the disk), and in random mode, half of the time.  Extending
+    a file, fallocate, chmod, chown and utimens take effect immediately.
+
+    When a recorded fsync failed (fsyncfail), all of the file's unwritten
+    sectors are forgotten, but the next fsync succeeds.  That's what Linux
+    does after a writeback error: dirty pages are marked clean, so data
+    written before a failed fsync can be lost even though a later fsync
+    succeeds.  Use --writeback none or random to see the effect (with "all",
+    everything was already written).
+
+  What a power loss loses: directory changes
+
+    Changes to directory entries (create, mkdir, symlink, link, unlink, rmdir
+    and rename) are not durable until their directory is fsynced, and
+    fsyncing a file doesn't make its directory entry durable.  That's all
+    that POSIX promises.  At the power loss, each directory keeps a prefix of
+    its unsynchronized changes, and --directory-writeback MODE says how much:
+
+      all      keep everything (the default)
+      none     lose everything since the directory was last fsynced
+      random   lose a random number of the most recent changes
+
+    A rename between two directories is atomic: it is either kept in both
+    directories or lost from both, and becomes durable when either directory
+    is fsynced.  Losing a directory's creation loses everything in it.
+
+    --directory-sync any makes any fsync or fsyncdir make all directory
+    changes so far durable, instead of only an fsync of the directory itself.
+    That's closer to journaling file systems like ext4 and xfs, which commit
+    all earlier metadata changes together.  It's useful for looking past
+    problems that only strict POSIX semantics expose.
+
+    So that changes can be undone, removed entries are really moved to a
+    directory called .dsfs-graveyard inside the target directory, and only
+    deleted when the removal becomes durable, or at the end of the replay.
+
+  What was lost is printed, for example:
+
+    inode X forgot 2 sectors due to power loss
+    lost directory change due to power loss: rename /tmp /final
+
+  Crash snapshots:
+
+    $ dsfs_replay replayed --crash-at 1000 --crash-at 2000 \
+        --crash-dir crashes < dsfs.log
+
+    This replays the log once.  After 1000 and 2000 operations, it copies the
+    target directory to crashes/crash.1000 and crashes/crash.2000, and
+    simulates a power loss in the copy without disturbing the replay.  Each
+    snapshot is identical to what --take N would have produced with the same
+    options and seed, but the log is only replayed once.  Alongside each one,
+    crash.N.replay.out has what --take N would have printed, crash.N.hash has
+    a hash of its contents (so that identical crash states can be
+    recognized), and crash.N.marks lists the marks replayed.
+
+    --crash-points FILE reads a list of points.  --max-pending N makes the
+    replay wait while there are N or more crash.* directories, so that a
+    checker can keep up and delete them.
+
+  Losing one thing at a time:
+
+    $ dsfs_replay replayed --lose-one --crash-at 1000 --crash-dir crashes \
+        < dsfs.log
+
+    Instead of losing everything that the modes say, this makes one snapshot
+    for each thing that is pending at the crash point (all of one file's
+    unwritten data, one unsynced truncation, or one directory change),
+    losing only that and making everything else durable:
+
+      crash.1000.0   loses nothing at all (a baseline)
+      crash.1000.1   loses only the first pending thing
+      ...
+
+    crash.N.K.blame says what was lost.  Losing a directory change also loses
+    the later changes in the same directory, which may depend on it.  If the
+    baseline is fine but crash.N.K isn't, the program depends on thing K being
+    durable at that point.
+
+    --lose-only K, with --take N, reproduces crash.N.K.  --list-losses lists
+    the pending things at the end of the replay.  --max-losses M skips crash
+    points where more than M things are pending.  These options imply
+    --writeback none.
+
+  Other options:
+
+    --marks-file FILE writes the marks replayed to FILE.
+
+
+Exploring many crash points: dsfs_explore
+
+  $ dsfs_explore [options] dsfs.log check_command [args...] [-- replay options]
+
+  dsfs_explore replays the log once per seed, takes crash snapshots at many
+  points, and runs "check_command args... DIR" on each one in parallel.  The
+  check should exit with status 0 if DIR is in an acceptable state.  It gets
+  some environment variables:
+
+    DSFS_TAKE   number of operations replayed
+    DSFS_SEED   random seed
+    DSFS_LOG    the log
+    DSFS_JOB    a small number that is unique among concurrent checks
+    DSFS_MARKS  a file listing the marks logged before the crash
+
+  Crash points are evenly spaced (--points N, between --from and --to), or
+  with --around-syncs, chosen just before and just after fsync and fsyncdir
+  operations, where interesting crashes tend to be.  --seeds N repeats
+  everything with N random seeds, and --jobs N sets how many checks run at
+  once (default 2).  Replay options go after "--", and default
+  to "--writeback none --directory-writeback none".
+
+  Crash states identical to one already checked are skipped (--no-dedupe to
+  check them anyway).  Failures are kept in the work directory, with the
+  command to reproduce each one, and grouped by the problems that the checks
+  reported, with numbers replaced by N, so that one bug doesn't hide another:
+
+    ok: 37, failed: 2, duplicates skipped: 31 (0 of them identical to a failure), missing: 0
+    FAIL at 10 (seed 0): see dsfs_explore.out/crash.10.0.*
+      reproduce: dsfs_replay DIR --take 10 --seed 0 --writeback none ... < dsfs.log
+    failures by reported problem:
+          2 ERROR: lost the new version
+
+  With --lose-one (or --max-losses M), each crash point is checked once
+  losing nothing and once for each pending thing, and the report says which
+  losses break recovery at crash points where losing nothing is fine.  When
+  several directory changes in the same directory fail, only the latest is
+  blamed, because the earlier ones fail by including it:
+
+    losses that break recovery (when losing nothing at the same crash point is fine):
+        1   unsynced directory change: create /pgdata/base/N/N (e.g. 30695.13)
+
+  Each crash state is a full copy of the target directory, so --lose-one at
+  crash points with many pending things is expensive.
+
+
+Hunting for bugs in PostgreSQL
+
+  The examples directory has a complete kit:
+
+    check_postgres.sh     a check command: starts PostgreSQL on a crashed data
+                          directory, lets crash recovery run, and fails if the
+                          server won't start, logs warnings or errors, or a
+                          query doesn't return true
+    pg_fuzz_workload.sh   a seeded random workload that creates, fills,
+                          updates, deletes, truncates, rewrites, vacuums and
+                          drops tables and databases, and checkpoints
+    pg_fuzz_check.sql     checks that the database agrees with the workload's
+                          ledger (see below)
+    pg_hunt.sh            records the random workload, then runs dsfs_explore
+                          with all of the above
+
+  $ PGBIN=/usr/lib/postgresql/16/bin examples/pg_hunt.sh /tmp/hunt 1 150 200 2 \
+      -- --writeback random --sector-size 512 --directory-writeback random
+
+  That records 150 random steps with seed 1, then checks 200 crash points
+  around fsyncs, with 2 seeds.  It uses three oracles:
+
+    * marks: every transaction acknowledged before the crash must survive
+    * a ledger: in the same transaction as every change, the workload records
+      the resulting row count of the table, and after recovery each table
+      must agree with its latest ledger entry
+    * the server log, data checksums and pg_amcheck, for corruption
+
+  check_postgres.sh can be used with other workloads.  It's configured with
+  environment variables: CHECK_QUERY (must return true), MARKS_QUERY (must
+  return true, with the marks loaded into a temporary table marks(m text)),
+  AMCHECK (run pg_amcheck), IGNORE_PATTERN (server log lines that aren't
+  problems) and PGBIN.
+
+  Some tips:
+
+    * Expect most early failures to be problems with the oracle or the
+      workload (a change that isn't in the same transaction as its ledger
+      entry, a benign warning), not bugs in the system under test.
+    * Run positive controls: settings that should break, such as fsync=off,
+      or full_page_writes=off with --sector-size 512 --writeback random.  If
+      the hunt doesn't find those, it won't find real bugs either.
+    * Once a problem is understood, find a way to look past it so it doesn't
+      hide the next one (for example, --directory-sync any).
+    * Use --lose-one to find out exactly which lost change breaks recovery.
+
+  Results with PostgreSQL 16 so far:
+
+    * With strict POSIX directory semantics, committed data is lost: new
+      relation files' directory entries are never fsynced, so after CREATE
+      TABLE AS, CHECKPOINT and a crash, the file can be gone, and recovery
+      doesn't recreate it because the redo point is past its creation.
+      --lose-one blames exactly that: "unsynced directory change: create
+      /pgdata/base/5/16384".  initdb also doesn't fsync the directory it
+      creates the data directory in.
+    * With --directory-sync any (like ext4 and xfs), random workloads
+      recovered correctly at hundreds of crash points, with random loss and
+      with each pending thing lost on its own.  Torn free space map pages are
+      zeroed with a WARNING, by design.
+    * With data_sync_retry=on (the behaviour before PostgreSQL 12), a failed
+      checkpoint fsync followed by a successful retry loses a committed
+      UPDATE.  With the default, PostgreSQL PANICs and recovers.
+    * Positive controls: fsync=off loses acknowledged transactions, and
+      full_page_writes=off with torn 512 byte sectors makes recovery fail with
+      invalid pages.
+
+
+Related work
+
+  * ALICE (OSDI 2014) records an application's system calls and explores
+    the crash states allowed by file system persistence models, reporting
+    which persistence assumptions the application depends on.
+  * CrashMonkey and ACE (OSDI 2018) test file systems themselves, with
+    bounded black-box crash testing of small workloads.
+  * CuttleFS (USENIX ATC 2020) is a FUSE file system that emulates fsync
+    failures, which showed how applications, including PostgreSQL, react.
+  * LazyFS (VLDB 2024) is a FUSE file system with its own page cache that
+    loses unsynced data and tears writes in a live system; Jepsen uses it.
+
+  dsfs differs mainly in recording once and replaying offline: crash states
+  are cheap, deterministic and reproducible from the log.
+
+
+Bugs and limitations
+
+  * Earlier versions failed when running PostgreSQL's make installcheck on
+    Linux (reads of corrupted data?), though it worked on FreeBSD.  initdb,
+    pgbench and the random workload above now work on Linux with PostgreSQL
+    16, but installcheck hasn't been tried again.
+  * Open flags are logged with the recording system's numeric values, so a
+    log recorded on one OS may not replay correctly on another.
+  * Extending a file, fallocate, chmod, chown and utimens are durable
+    immediately, which is kinder than a real file system might be.
+  * Crash snapshots are full copies, which is slow and uses a lot of space for
+    large data directories.
+
+
+Notes
+
+  * The recorder runs in non-threaded mode.  It's not clear how to do a more
+    concurrent version and stay sane.
+
+  * Page cache buffering and partial writes due to power loss are entirely
+    different phenomena at different levels of the storage stack, but this
+    tool doesn't attempt to model their failure modes separately; it
+    generalises the problem to barriers at which it is known that all data
+    for a file is down on disk, and tries to "spread the failure around" so
+    that it's likely to break something.

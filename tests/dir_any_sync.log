@@ -1,0 +1,7 @@
+(create "/a" 33345 33152 5)
+(create "/b" 33345 33152 6)
+(fsync "/b" 0 6)
+(create "/c" 33345 33152 7)
+(release 5)
+(release 6)
+(release 7)

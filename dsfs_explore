@@ -1,0 +1,295 @@
+#!/bin/sh
+#
+# Replay a dsfs log up to many different crash points (and with several
+# random seeds), and run a check command on each result.
+#
+# See "dsfs_explore --help".
+
+set -e
+
+usage() {
+	cat >&2 <<EOF
+usage: $0 [options] log check_command [check_args...]
+
+Replays log up to a series of crash points, and runs
+"check_command [check_args...] DIR" on each resulting directory.  The
+check command should exit with status 0 if DIR is acceptable.  These
+environment variables describe the crash for the check command:
+
+  DSFS_TAKE   number of operations replayed
+  DSFS_SEED   random seed
+  DSFS_LOG    the log
+  DSFS_JOB    a small number that is unique among concurrent checks
+  DSFS_MARKS  a file listing the marks (see dsfs_record) logged before the
+              crash, one per line
+
+The log is replayed once per seed, and crash states are copied out as the
+replay passes each crash point, so many crash points cost little more than
+one replay.  Crash states that are identical to one already checked are
+skipped (unless --no-dedupe).
+
+Options:
+  --points N           number of crash points (default 20)
+  --around-syncs       choose crash points just before and just after
+                       fsync and fsyncdir operations (sampled down to
+                       --points), instead of evenly spaced points
+  --from N             first operation number to consider (default 1)
+  --to N               last operation number to consider (default: all)
+  --seeds N            seeds per crash point (default 1, starting at 0)
+  --jobs N             concurrent replays (default 2)
+  --workdir DIR        where to replay (default dsfs_explore.out)
+  --keep-all           keep every replayed directory, not just failures
+  --no-dedupe          check every crash state, even if an identical one
+                       has already been checked
+  --lose-one           at each crash point, instead of losing everything
+                       the replay options say, check a baseline that loses
+                       nothing, and then one crash state for each pending
+                       thing (a file's unsynced data, an unsynced truncation,
+                       a directory change) that loses only that, and report
+                       which losses break recovery (implies --writeback none)
+  --max-losses M       --lose-one, but skip crash points where more than M
+                       things are pending (each one is a full copy)
+  --replay PATH        dsfs_replay to use (default: next to this script)
+  --                   everything after this is passed to dsfs_replay,
+                       for example: -- --writeback random
+                                       --directory-writeback random
+
+Default replay options are "--writeback none --directory-writeback none".
+EOF
+	exit 1
+}
+
+here=`cd \`dirname "$0"\` && pwd`
+
+# Internal: check one crash snapshot.  Invoked through xargs.  The id is
+# N (crash after N operations), or N.K with --lose-one (losing only pending
+# thing K).
+if [ "$1" = "--check-one" ] ; then
+	shift
+	id="$1"; seed="$2"; dir="$3"
+	take=${id%%.*}
+	k=0
+	case $id in *.*) k=${id#*.} ;; esac
+	result="$DSFS_WORKDIR/results/$id.$seed"
+	keep="$DSFS_WORKDIR/crash.$id.$seed"
+	hash=`cat "$dir.hash"`
+	blame=`cat "$dir.blame" 2> /dev/null || true`	# description, [directory, position]
+	if [ -z "$DSFS_NO_DEDUPE" ] ; then
+		# mkdir is atomic, so concurrent checkers agree on who goes first
+		if ! mkdir "$DSFS_WORKDIR/hashes/$hash" 2> /dev/null ; then
+			printf 'dup %s %s %s\n%s\n' $id $seed $hash "$blame" > "$result"
+			rm -fr "$dir" "$dir".*
+			exit 0
+		fi
+	fi
+	if DSFS_TAKE=$take DSFS_SEED=$seed DSFS_JOB=$(( (take * 31 + k) % 1000 )) \
+			DSFS_MARKS="$dir.marks" \
+			sh -c "$DSFS_CHECK \"\$1\"" check "$dir" > "$dir.check.out" 2>&1 ; then
+		printf 'ok %s %s %s\n%s\n' $id $seed $hash "$blame" > "$result"
+		if [ -z "$DSFS_KEEP_ALL" ] ; then
+			rm -fr "$dir" "$dir".*
+			exit 0
+		fi
+	else
+		printf 'FAIL %s %s %s\n%s\n' $id $seed $hash "$blame" > "$result"
+	fi
+	# keep it (this also stops it counting towards --max-pending)
+	for f in "$dir".* ; do
+		mv "$f" "$keep.${f#"$dir".}"
+	done
+	mv "$dir" "$keep"
+	exit 0
+fi
+
+points=20
+around_syncs=
+from=1
+to=
+seeds=1
+jobs=2
+workdir=dsfs_explore.out
+keep_all=
+no_dedupe=
+lose_one=
+replay="$here/dsfs_replay"
+replay_args=
+
+while [ $# -gt 0 ] ; do
+	case "$1" in
+		--points) points="$2"; shift 2 ;;
+		--around-syncs) around_syncs=1; shift ;;
+		--from) from="$2"; shift 2 ;;
+		--to) to="$2"; shift 2 ;;
+		--seeds) seeds="$2"; shift 2 ;;
+		--jobs) jobs="$2"; shift 2 ;;
+		--workdir) workdir="$2"; shift 2 ;;
+		--keep-all) keep_all=1; shift ;;
+		--no-dedupe) no_dedupe=1; shift ;;
+		--lose-one) lose_one=--lose-one; shift ;;
+		--max-losses) lose_one="--lose-one --max-losses $2"; shift 2 ;;
+		--replay) replay="$2"; shift 2 ;;
+		--help|-h) usage ;;
+		-*) usage ;;
+		*) break ;;
+	esac
+done
+[ $# -ge 2 ] || usage
+log="$1"; shift
+
+# Split the check command from replay options after "--".
+check=
+while [ $# -gt 0 ] && [ "$1" != "--" ] ; do
+	check="$check '`printf '%s' "$1" | sed "s/'/'\\\\''/g"`'"
+	shift
+done
+if [ "$1" = "--" ] ; then
+	shift
+	replay_args="$*"
+fi
+[ -n "$replay_args" ] || replay_args="--writeback none --directory-writeback none"
+
+ops=`wc -l < "$log" | tr -d ' '`
+[ -n "$to" ] || to=$ops
+
+# Candidate crash points (the number of operations to replay).
+mkdir -p "$workdir/results"
+workdir=`cd "$workdir" && pwd`
+rm -f "$workdir/results/"*
+candidates="$workdir/candidates"
+if [ -n "$around_syncs" ] ; then
+	grep -n '^(fsync' "$log" | cut -d: -f1 |
+		awk -v from=$from -v to=$to '{
+			# just before the sync, and just after it
+			if ($1 - 1 >= from && $1 - 1 <= to) print $1 - 1;
+			if ($1 >= from && $1 <= to) print $1;
+		}' | sort -n -u > "$candidates"
+else
+	awk -v from=$from -v to=$to 'BEGIN { for (i = from; i <= to; i++) print i }' > "$candidates"
+fi
+total=`wc -l < "$candidates" | tr -d ' '`
+if [ "$total" -eq 0 ] ; then
+	echo "no crash points in range" >&2
+	exit 1
+fi
+
+# Sample evenly down to the requested number of points.
+awk -v n=$points -v total=$total '
+	BEGIN { if (n > total) n = total }
+	{ line[NR] = $1 }
+	END {
+		for (i = 0; i < n; i++) {
+			j = (n == 1) ? total : int(1 + i * (total - 1) / (n - 1));
+			if (!(j in seen)) { print line[j]; seen[j] = 1 }
+		}
+	}' "$candidates" > "$workdir/points"
+
+rm -fr "$workdir/hashes" "$workdir/crash."* "$workdir/seed."*
+mkdir -p "$workdir/hashes"
+echo "replaying `wc -l < "$workdir/points" | tr -d ' '` crash points x $seeds seeds of $log ($ops operations) with: $replay_args"
+
+rm -f "$workdir/produced"
+seed=0
+while [ $seed -lt $seeds ] ; do
+	crash_dir="$workdir/seed.$seed"
+	mkdir -p "$crash_dir/target" "$crash_dir/crashes"
+	# Stream snapshots to the checkers as the replay produces them,
+	# but don't let unchecked snapshots pile up.
+	"$replay" "$crash_dir/target" --seed $seed $replay_args $lose_one \
+		--crash-points "$workdir/points" --crash-dir "$crash_dir/crashes" \
+		--max-pending $(( jobs * 2 )) < "$log" 2> "$crash_dir/replay.err" |
+		while read word id path ; do
+			echo "$id $seed $path"
+		done |
+		tee -a "$workdir/produced" |
+		DSFS_WORKDIR="$workdir" DSFS_CHECK="$check" DSFS_KEEP_ALL="$keep_all" \
+		DSFS_NO_DEDUPE="$no_dedupe" \
+			xargs -P "$jobs" -n 3 "$0" --check-one
+	skipped=`grep -c '^skipping crash point' "$crash_dir/replay.err" || true`
+	[ "$skipped" -eq 0 ] || echo "skipped $skipped crash points with too many pending things"
+	if grep -qv '^skipping crash point' "$crash_dir/replay.err" ; then
+		echo "replay with seed $seed reported:" >&2
+		grep -v '^skipping crash point' "$crash_dir/replay.err" >&2
+	fi
+	rm -fr "$crash_dir"
+	seed=$(( seed + 1 ))
+done
+
+# A duplicate's result is the result of the identical state that was checked.
+summary="$workdir/summary"
+for f in "$workdir/results/"* ; do
+	head -1 "$f"
+done > "$summary.tmp"
+awk '
+	NR == FNR { if ($1 != "dup") status[$4] = $1; next }
+	{ print ($1 == "dup" ? "dup-" status[$4] : $1), $2, $3, $4 }
+' "$summary.tmp" "$summary.tmp" > "$summary"
+rm -f "$summary.tmp"
+
+ok=`grep -c '^ok' "$summary" || true`
+failed=`grep -c '^FAIL' "$summary" || true`
+dups=`grep -c '^dup' "$summary" || true`
+dup_failed=`grep -c '^dup-FAIL' "$summary" || true`
+expected=`expr "\`wc -l < "$workdir/points"\`" \* $seeds || true`
+[ -z "$lose_one" ] || expected=`wc -l < "$workdir/produced"`
+missing=$(( expected - ok - failed - dups ))
+echo "ok: $ok, failed: $failed, duplicates skipped: $dups ($dup_failed of them identical to a failure), missing: $missing"
+reproduce() {
+	id=$1; seed=$2
+	take=${id%%.*}
+	case $id in
+		*.*) echo "$replay DIR --take $take --lose-only ${id#*.} --seed $seed $replay_args < $log" ;;
+		*) echo "$replay DIR --take $take --seed $seed $replay_args < $log" ;;
+	esac
+}
+grep '^FAIL' "$summary" | sort -t' ' -k2,2n -k3,3n |
+	while read status id seed hash ; do
+		echo "$status at $id (seed $seed): see $workdir/crash.$id.$seed.*"
+		echo "  reproduce: `reproduce $id $seed`"
+	done
+
+# Triage: group failures by the problems their checks reported, with
+# numbers replaced by N, so that one bug doesn't hide another.
+if [ "$failed" -gt 0 ] ; then
+	echo "failures by reported problem:"
+	for f in "$workdir"/crash.*.check.out ; do
+		grep -E 'ERROR|WARNING|FATAL|PANIC|returned|found' "$f" |
+			sed -E 's/^[0-9]{4}-[0-9-]+ [0-9:.]+ [A-Z]+ \[[0-9]+\] //; s/[0-9]+/N/g' |
+			sort -u
+	done | sort | uniq -c | sort -rn | head -20
+fi
+
+# Blame: with --lose-one, a failure at N.K whose baseline N.0 passed means
+# that recovery depends on the thing lost in K being durable.  Losing a
+# directory change also loses the later changes in the same directory, so
+# if several fail for one directory, only the latest is the culprit.
+if [ -n "$lose_one" ] && [ $(( failed + dup_failed )) -gt 0 ] ; then
+	echo "losses that break recovery (when losing nothing at the same crash point is fine):"
+	grep -E '^(FAIL|dup-FAIL) [0-9]+\.[1-9]' "$summary" |
+		while read status id seed hash ; do
+			take=${id%%.*}
+			result="$workdir/results/$id.$seed"
+			dir=`sed -n 3p "$result"`
+			if [ -n "$dir" ] ; then
+				position=`sed -n 4p "$result"`
+				later=`grep -E '^(FAIL|dup-FAIL) '$take'\.[0-9]+ '$seed' ' "$summary" |
+					while read s2 id2 seed2 h2 ; do
+						r2="$workdir/results/$id2.$seed2"
+						if [ "\`sed -n 3p "$r2"\`" = "$dir" ] &&
+						   [ "\`sed -n 4p "$r2"\`" -gt "$position" ] ; then
+							echo yes
+						fi
+					done`
+				[ -z "$later" ] || continue
+			fi
+			if grep -qE "^(ok|dup-ok) $take\.0 $seed " "$summary" ; then
+				sed -n 2p "$workdir/results/$id.$seed" |
+					sed -E 's/[0-9]+/N/g; s/^/  /' | sed "s/\$/	(e.g. $id)/"
+			fi
+		done | sort | awk -F'\t' '{ n[$1]++; e[$1] = $2 } END { for (k in n) printf "%5d %s %s\n", n[k], k, e[k] }' |
+		sort -rn | head -30
+	baseline_failed=`grep -cE '^(FAIL|dup-FAIL) [0-9]+\.0 ' "$summary" || true`
+	[ "$baseline_failed" -eq 0 ] ||
+		echo "($baseline_failed crash points failed even when losing nothing, so nothing there can be blamed)"
+fi
+
+[ "$failed" -eq 0 ] && [ "$missing" -eq 0 ]
