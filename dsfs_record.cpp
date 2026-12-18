@@ -240,6 +240,8 @@ dsfs_mkdir(const char *path, mode_t mode)
 		return -ENAMETOOLONG;
 
 	res = mkdir(remapped, mode);
+	if (res == 0)
+		(void) lchown(remapped, fuse_get_context()->uid, fuse_get_context()->gid);
 	if (res == -1)
 		return -errno;
 
@@ -396,8 +398,8 @@ dsfs_chown(const char *path, uid_t uid, gid_t gid)
 
 	dsfs_log_begin("chown");
 	dsfs_log_string(path);
-	dsfs_log_number(uid);
-	dsfs_log_number(gid);
+	dsfs_log_number((int) uid);	/* -1 means unchanged */
+	dsfs_log_number((int) gid);
 	dsfs_log_end();
 
 	return 0;
@@ -460,6 +462,8 @@ dsfs_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 		return -ENAMETOOLONG;
 
 	res = open(remapped, fi->flags, mode);
+	if (res >= 0)
+		(void) fchown(res, fuse_get_context()->uid, fuse_get_context()->gid);
 	if (res == -1)
 		return -errno;
 
