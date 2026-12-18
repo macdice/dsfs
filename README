@@ -9,6 +9,10 @@ durable are undone.  dsfs_explore does that at many points and checks
 whether the program can recover from each one, and which lost change it
 couldn't survive.
 
+LLMs seem to be quite good at using this to turn TLA+ theoretical discoveries
+into data-loss demonstrations (and Claude helped me extend and debug this tool
+at the same time).
+
 Goals:
 
   * Simulate crashes with partial writes of user data at sector level
